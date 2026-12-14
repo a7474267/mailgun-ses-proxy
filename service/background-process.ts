@@ -16,6 +16,30 @@ const log = logger.child({ service: "backgroundProcess" })
 const NEWSLETTER_VISIBILITY_TIMEOUT = parseInt(process.env.NEWSLETTER_VISIBILITY_TIMEOUT || "900")
 
 /**
+ * Wait time after a failed poll. A single transient error (e.g. DNS
+ * EAI_AGAIN for the SQS endpoint) used to reject the whole loop; Next.js
+ * swallowed the unhandled rejection, so the process stayed up while the
+ * queue was never polled again (events stopped reaching Ghost silently).
+ */
+const RETRY_DELAY_MS = parseInt(process.env.QUEUE_RETRY_DELAY_MS || "5000")
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * Run one poll iteration forever; log and back off on any error instead of
+ * letting the loop die.
+ */
+async function pollForever(name: string, iteration: () => Promise<void>) {
+    while (true) {
+        try {
+            await iteration()
+        } catch (e) {
+            log.error({ err: e }, `[${name}] poll failed, retrying in ${RETRY_DELAY_MS}ms`)
+            await sleep(RETRY_DELAY_MS)
+        }
+    }
+}
+
+/**
  *  This method process all the newsletter messages in the queue
  */
 export async function processNewsletterQueue() {
@@ -29,14 +53,14 @@ export async function processNewsletterQueue() {
         WaitTimeSeconds: 20,
     }
     const command = new ReceiveMessageCommand(input)
-    while (true) {
-        let { Messages } = await sqsClient().send(command)
+    await pollForever("processNewsletterQueue", async () => {
+        const { Messages } = await sqsClient().send(command)
         if (Messages && Messages.length > 0) {
             for (const message of Messages) {
                 await validateAndSend(message)
             }
         }
-    }
+    })
 }
 
 /**
@@ -52,10 +76,10 @@ export async function processNewsletterEventsQueue() {
         WaitTimeSeconds: 20,
     }
     const command = new ReceiveMessageCommand(input)
-    while (true) {
-        let response = await sqsClient().send(command)
+    await pollForever("processNewsletterEventsQueue", async () => {
+        const response = await sqsClient().send(command)
         if (response.Messages) await processNewsletterEmailEvents(response)
-    }
+    })
 }
 
 /**
@@ -71,8 +95,8 @@ export async function processSystemEventsQueue() {
         WaitTimeSeconds: 20,
     }
     const command = new ReceiveMessageCommand(input)
-    while (true) {
-        let response = await sqsClient().send(command)
+    await pollForever("processSystemEventsQueue", async () => {
+        const response = await sqsClient().send(command)
         if (response.Messages) await processSystemEmailEvents(response)
-    }
+    })
 }
